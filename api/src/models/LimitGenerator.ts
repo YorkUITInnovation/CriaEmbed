@@ -114,16 +114,13 @@ function getIP(req: Request): string {
   return req.ip || "unknown";
 }
 
-const KEY_GENERATORS: KeyGeneratorSpec[] = [
+// Per-client limits only. Never key on the Host header: every visitor to a
+// deployment sends the same Host, so a host key turns each per-client limit
+// into one shared deployment-wide cap (e.g. 200 widget loads/day for everyone).
+export const KEY_GENERATORS: KeyGeneratorSpec[] = [
   {
     kind: "ip",
     generator: async (req: Request, _: Response): Promise<string> => getIP(req)
-  },
-  {
-    kind: "host",
-    // Express lowercases header names; "Host" is always undefined.
-    generator: async (req: Request, _: Response): Promise<string> =>
-      req.headers.host?.toString() || getIP(req)
   }
 ];
 
