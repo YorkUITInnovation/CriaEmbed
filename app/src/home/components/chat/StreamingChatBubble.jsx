@@ -121,22 +121,17 @@ export default function StreamingChatBubble({
     isThinking || steps.length > 0 || (isComplete && steps.length > 0);
   const showSkeleton = showShimmer && isLive && !message && steps.length === 0;
 
-  if (hasError) {
-    return (
-      <AgentShell>
-        <ErrorCard role="alert">
-          <ErrorTitle>Couldn&apos;t complete this response</ErrorTitle>
-          {errorMessage || "Please try again in a moment."}
-        </ErrorCard>
-      </AgentShell>
-    );
-  }
-
   const parsedMessage = message && !isLive ? parseHTMLEmojis(message) : message;
 
   return (
     <AgentShell>
       <ContentStack>
+        {hasError && (
+          <ErrorCard role="alert">
+            <ErrorTitle>Couldn&apos;t complete this response</ErrorTitle>
+            {errorMessage || "Please try again in a moment."}
+          </ErrorCard>
+        )}
         {showThinkingBlock && (
           <ReasoningBlock
             steps={steps}

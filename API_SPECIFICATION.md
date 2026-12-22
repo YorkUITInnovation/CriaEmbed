@@ -384,6 +384,11 @@ Tests use mocked providers or local transports, not live model credentials.
   iframes and close buttons have accessible labels.
 - Empty or failed streams show an error rather than silently submitting the
   same non-idempotent prompt again through `/send`.
+- The widget cancels a stream on its configured request deadline, expiration,
+  or unmount. A timeout preserves any partial answer with an error; late events
+  from that request cannot affect a later turn.
+  Criabot saves history before sending `done`, so a timed-out turn may already
+  be saved; the timeout message warns that resending may duplicate it.
 
 Run `npm test` and `npm run build` from `CriaEmbed/app` for frontend regression
 checks. Tests exercise viewport updates/cleanup, pointer resizing/cancellation,

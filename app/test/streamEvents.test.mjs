@@ -358,6 +358,31 @@ test("done finalizes without waiting for EOF", async () => {
   }
 });
 
+test("terminal completion does not wait for reader cancellation to settle", async () => {
+  const previousFetch = globalThis.fetch;
+  const encoder = new TextEncoder();
+  globalThis.fetch = async () => ({
+    ok: true,
+    body: {
+      getReader: () => ({
+        read: async () => ({
+          done: false,
+          value: encoder.encode(sse({ type: "done" })),
+        }),
+        cancel: () => new Promise(() => {}),
+        releaseLock() {},
+      }),
+    },
+  });
+  try {
+    const handler = new StreamingChatHandler("bot", "chat", "http://api.test");
+    const result = await withTimeout(handler.sendStream("hi"));
+    assert.equal(result.outcome, "success");
+  } finally {
+    globalThis.fetch = previousFetch;
+  }
+});
+
 test("done followed by error in one batch is a terminal violation", async () => {
   const previousFetch = globalThis.fetch;
   globalThis.fetch = mockFetchStream([

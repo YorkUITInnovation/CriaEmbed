@@ -70,27 +70,27 @@ export async function checkChatExpired() {
 
 export default class QueryBox extends Component {
   #sendButtonId = "query-send-button";
-  #mounted = true;
   #chatExpiredCheckInterval = 120 * 1000;
   #chatExpired = false;
   #loadingTimer;
+  #activeRequest = null;
+  #disposed = false;
   state = { isLoading: false };
 
   componentDidMount() {
-    // Only on mount
-    if (!this.#mounted) return;
-    this.#mounted = false;
+    this.#disposed = false;
 
     clearInterval(ChatExpiredCheckIntervalId);
     ChatExpiredCheckIntervalId = setInterval(
       this.checkChatExpired.bind(this),
       this.#chatExpiredCheckInterval
     );
-    document.addEventListener("chatDispatch", this.onChatDispatch.bind(this));
+    document.addEventListener("chatDispatch", this.onChatDispatch);
+    document.addEventListener("chatExpired", this.onChatExpired);
   }
 
-  onChatDispatch(event) {
-    if (this.state.isLoading) return;
+  onChatDispatch = (event) => {
+    if (this.#activeRequest || this.#chatExpired) return;
 
     const content = event.detail;
 
@@ -98,22 +98,26 @@ export default class QueryBox extends Component {
       return;
     }
 
-    // Loading fails
-    this.setLoading(true);
+    this.sendChat(content);
+  };
 
-    this.sendChat(content)
-      .catch(() => this.setLoading(false))
-      .finally(() => this.setLoading(false));
-  }
+  onChatExpired = () => {
+    this.#chatExpired = true;
+    this.cancelActiveRequest();
+  };
 
   setLoading(isLoading) {
     if (!isLoading) clearTimeout(this.#loadingTimer);
     this.setState({ isLoading: isLoading });
   }
 
-  onChatTimeout() {
-    if (!this.state.isLoading) return;
-    this.setLoading(false);
+  cancelActiveRequest() {
+    const request = this.#activeRequest;
+    if (!request) return;
+    this.#activeRequest = null;
+    clearTimeout(this.#loadingTimer);
+    request.handler.cancel();
+    if (!this.#disposed) this.setLoading(false);
   }
 
   getQueryBoxTheme() {
@@ -121,11 +125,12 @@ export default class QueryBox extends Component {
   }
 
   async checkChatExpired() {
-    if (this.chatExpired) return;
-    const response = await checkChatExpired();
+    if (this.#chatExpired) return;
 
     try {
+      const response = await checkChatExpired();
       const json = (await response.json()) || {};
+      if (this.#disposed) return;
 
       if (json.code === "SUCCESS") {
         // Case 1) Chat expired
@@ -152,33 +157,47 @@ export default class QueryBox extends Component {
   }
 
   async sendChat(content) {
-    // Set timeout
-    const timeout = chatTimeoutMs(window.Cria);
-    this.setLoading(true);
-    clearTimeout(this.#loadingTimer);
-    // This controls loading UI only; SSE cancellation remains separate.
-    this.#loadingTimer = setTimeout(this.onChatTimeout.bind(this), timeout);
-
     document.dispatchEvent(new CustomEvent("chatSend", { detail: content }));
-
     return this.sendChatStreaming(content);
   }
 
   componentWillUnmount() {
+    this.#disposed = true;
+    document.removeEventListener("chatDispatch", this.onChatDispatch);
+    document.removeEventListener("chatExpired", this.onChatExpired);
+    clearInterval(ChatExpiredCheckIntervalId);
     clearTimeout(this.#loadingTimer);
+    this.cancelActiveRequest();
   }
 
   async sendChatStreaming(content) {
-    try {
-      const handler = new StreamingChatHandler(
-        window.Cria.botId,
-        window.Cria.chatId,
-        window.Cria.chatApiUrl,
-        { devKey: window.Cria.devKey }
-      );
+    const handler = new StreamingChatHandler(
+      window.Cria.botId,
+      window.Cria.chatId,
+      window.Cria.chatApiUrl,
+      { devKey: window.Cria.devKey }
+    );
+    const request = { handler };
+    this.#activeRequest = request;
+    const isCurrent = () => this.#activeRequest === request;
+    this.setLoading(true);
 
+    try {
+      this.#loadingTimer = setTimeout(() => {
+        if (!isCurrent()) return;
+        this.cancelActiveRequest();
+        document.dispatchEvent(
+          new CustomEvent("chatStreamError", {
+            detail: {
+              message:
+                "The request timed out. The response may already have been saved, so sending the question again may duplicate it.",
+            },
+          })
+        );
+      }, chatTimeoutMs(window.Cria));
       const result = await handler.sendStream(content, {
         onStatus: (engine, state, message) => {
+          if (!isCurrent()) return;
           // Emit status event - will be consumed by ChatList
           document.dispatchEvent(
             new CustomEvent("chatStatus", {
@@ -187,6 +206,7 @@ export default class QueryBox extends Component {
           );
         },
         onChunk: (chunk) => {
+          if (!isCurrent()) return;
           // Emit chunk event
           document.dispatchEvent(
             new CustomEvent("chatChunk", {
@@ -195,6 +215,7 @@ export default class QueryBox extends Component {
           );
         },
         onCitations: (sources) => {
+          if (!isCurrent()) return;
           // Emit citations event
           document.dispatchEvent(
             new CustomEvent("chatCitations", {
@@ -203,53 +224,21 @@ export default class QueryBox extends Component {
           );
         },
         onError: (error) => {
+          if (!isCurrent()) return;
           console.error("Streaming error:", error);
-          // Emit a fallback chatReply so existing UI flow unlocks input and renders error.
-          document.dispatchEvent(
-            new CustomEvent("chatReply", {
-              detail: {
-                code: "ERROR",
-                reply: null,
-                replyId: null,
-                relatedPrompts: null,
-                verifiedResponse: null,
-                message: error.message,
-              },
-            })
-          );
-          document.dispatchEvent(
-            new CustomEvent("chatStreamError", {
-              detail: { message: error.message },
-            })
-          );
         },
         onComplete: (result) => {
+          if (!isCurrent()) return;
           // Success requires a terminal `done` (outcome === success).
           // EOF with partial text without done is interrupted, not success.
-          if (result.outcome === "aborted") {
-            return;
-          }
-
           if (result.outcome !== "success" || !result.received_done) {
             const errorMsg =
               result.errors.join("; ") ||
-              (result.outcome === "interrupted"
+              (result.outcome === "aborted"
+                ? "The request was cancelled. Please try again."
+                : result.outcome === "interrupted"
                 ? "The response ended without a terminal done event."
                 : "The response ended without an answer. Please try again.");
-            document.dispatchEvent(
-              new CustomEvent("chatReply", {
-                detail: {
-                  code: "ERROR",
-                  reply: null,
-                  replyId: null,
-                  relatedPrompts: null,
-                  verifiedResponse: null,
-                  message: errorMsg,
-                  outcome: result.outcome,
-                  partialEmitted: result.partial_emitted,
-                },
-              })
-            );
             document.dispatchEvent(
               new CustomEvent("chatStreamError", {
                 detail: {
@@ -296,6 +285,7 @@ export default class QueryBox extends Component {
 
       return result;
     } catch (error) {
+      if (!isCurrent()) return;
       console.error("Streaming error:", error);
       document.dispatchEvent(
         new CustomEvent("chatStreamError", {
@@ -304,6 +294,11 @@ export default class QueryBox extends Component {
           },
         })
       );
+    } finally {
+      if (isCurrent()) {
+        this.#activeRequest = null;
+        this.setLoading(false);
+      }
     }
   }
 

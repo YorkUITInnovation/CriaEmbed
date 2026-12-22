@@ -115,9 +115,9 @@ export class StreamingChatHandler {
       let terminalKind = null; // "done" | "error"
       let terminalViolation = false;
 
-      const cancelReader = async () => {
+      const cancelReader = () => {
         try {
-          await reader.cancel();
+          Promise.resolve(reader.cancel()).catch(() => {});
         } catch (_e) {
           // ignore
         }
@@ -162,7 +162,7 @@ export class StreamingChatHandler {
         } else {
           result.outcome = terminalKind === "done" ? "success" : "error";
         }
-        await cancelReader();
+        cancelReader();
         onComplete(result);
         return result;
       };
@@ -181,7 +181,7 @@ export class StreamingChatHandler {
           result.received_error = true;
           onError(new Error(errorMsg));
           result.errors.push(errorMsg);
-          await cancelReader();
+          cancelReader();
           onComplete(result);
           return result;
         }

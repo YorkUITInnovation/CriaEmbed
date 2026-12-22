@@ -8,7 +8,6 @@ import {
   ChatSystemMessage,
 } from "./ChatSystemMessage.jsx";
 import ChatExpiredButton from "./ChatExpiredButton.jsx";
-import { chatTimeoutMs } from "../../utils/chatTimeout.js";
 import { shouldAutoAnchorToResponseTop } from "../../utils/showSources.js";
 
 const Frame = styled.div`
@@ -113,7 +112,6 @@ export default class ChatList extends Component {
   #expiredTime = null;
   #waitingChatId = null;
   #streamFinalized = false;
-  #streamTimer = null;
   #scrollBottomThreshold = 72;
   #lockAutoStickToBottom = false;
   #smoothScrollRaf = null;
@@ -443,39 +441,19 @@ export default class ChatList extends Component {
     });
   };
 
-  onChatTimeout = () => {
-    if (!this.state.streaming) return;
-
-    this.finalizeStreamingReply({
-      code: "ERROR",
-      reply: null,
-      message: "The request timed out. Please try again.",
-    });
-  };
-
   insertChatElement(...chats) {
-    this.setState({ chats: [...this.state.chats, ...chats] });
+    this.setState((prev) => ({ chats: [...prev.chats, ...chats] }));
   }
 
   clearStreaming() {
     this.#waitingChatId = null;
     this.#streamFinalized = false;
-    clearTimeout(this.#streamTimer);
-    this.#streamTimer = null;
     this.setState({ streaming: null });
   }
 
   beginStreaming() {
-    const waitingChatId = Math.random();
-    this.#waitingChatId = waitingChatId;
+    this.#waitingChatId = {};
     this.#streamFinalized = false;
-    clearTimeout(this.#streamTimer);
-    // Follow the API-published budget (90s fallback for older APIs).
-    this.#streamTimer = setTimeout(() => {
-      if (this.#waitingChatId !== waitingChatId) return;
-      this.onChatTimeout();
-    }, chatTimeoutMs(typeof window !== "undefined" ? window.Cria : undefined));
-
     this.setState({
       streaming: { ...EMPTY_STREAM },
     });
@@ -516,34 +494,40 @@ export default class ChatList extends Component {
 
   onChatStatus = (event) => {
     const { engine, state, message } = event.detail || {};
-    if (!engine || !this.state.streaming) return;
+    if (!engine || !this.#waitingChatId) return;
     this.appendReasoningStep(engine, state, message);
   };
 
   onChatChunk = (event) => {
     const chunk = event.detail;
-    if (!chunk || !this.state.streaming) return;
+    if (!chunk || !this.#waitingChatId) return;
 
-    this.setState((prev) => ({
-      streaming: {
-        ...prev.streaming,
-        message: `${prev.streaming.message}${chunk}`,
-        showShimmer: false,
-      },
-    }));
+    this.setState(
+      (prev) =>
+        prev.streaming && {
+          streaming: {
+            ...prev.streaming,
+            message: `${prev.streaming.message}${chunk}`,
+            showShimmer: false,
+          },
+        }
+    );
   };
 
   onChatCitations = (event) => {
     const sources = event.detail;
-    if (!Array.isArray(sources) || !this.state.streaming) return;
+    if (!Array.isArray(sources) || !this.#waitingChatId) return;
 
-    this.setState((prev) => ({
-      streaming: {
-        ...prev.streaming,
-        citations: sources,
-        showShimmer: false,
-      },
-    }));
+    this.setState(
+      (prev) =>
+        prev.streaming && {
+          streaming: {
+            ...prev.streaming,
+            citations: sources,
+            showShimmer: false,
+          },
+        }
+    );
   };
 
   onChatStreamComplete = () => {
@@ -551,7 +535,7 @@ export default class ChatList extends Component {
   };
 
   onChatStreamError = (event) => {
-    if (!this.state.streaming || this.#streamFinalized) return;
+    if (!this.#waitingChatId || this.#streamFinalized) return;
 
     this.finalizeStreamingReply({
       code: "ERROR",
@@ -577,49 +561,50 @@ export default class ChatList extends Component {
   }
 
   finalizeStreamingReply(detail) {
-    if (this.#streamFinalized) return;
+    if (this.#streamFinalized || !this.#waitingChatId) return;
     this.#streamFinalized = true;
     this.#waitingChatId = null;
-    clearTimeout(this.#streamTimer);
-    this.#streamTimer = null;
+    this.setState((prev) => {
+      const streaming = prev.streaming;
+      if (!streaming) return null;
 
-    const streaming = this.state.streaming;
-    if (!streaming) return;
+      const finalMessage = detail?.reply || streaming.message || null;
+      const isError = detail?.code === "ERROR" || !finalMessage?.trim();
+      const finalizedStream = {
+        ...streaming,
+        message: finalMessage,
+        isComplete: true,
+        showShimmer: false,
+        elapsedMs: detail?.elapsedMs ?? streaming.elapsedMs,
+        citations:
+          detail?.citations?.length > 0
+            ? detail.citations
+            : streaming.citations,
+        hasError: isError,
+        errorMessage: isError
+          ? detail?.message ||
+            "Failed to retrieve a response. Please try again."
+          : null,
+      };
 
-    const finalMessage = detail?.reply || streaming.message || null;
-    const isError =
-      detail?.code === "ERROR" || (!finalMessage && !streaming.message?.trim());
-    const resolvedMessage = finalMessage || streaming.message || null;
-
-    const finalizedStream = {
-      ...streaming,
-      message: resolvedMessage,
-      isComplete: true,
-      showShimmer: false,
-      elapsedMs: detail?.elapsedMs ?? streaming.elapsedMs,
-      citations:
-        detail?.citations?.length > 0 ? detail.citations : streaming.citations,
-      hasError: isError,
-      errorMessage: isError
-        ? detail?.message || "Failed to retrieve a response. Please try again."
-        : null,
-    };
-
-    this.insertChatElement(
-      <Chat
-        key={Math.random().toString()}
-        time={this.getTimeString()}
-        pictureURL={this.#botIconUrl}
-        content={this.buildStreamingContent(finalizedStream)}
-        autoPlay={this.state.autoPlay}
-        userMessage={false}
-        allowCopy={!isError}
-        relatedPrompts={detail?.relatedPrompts}
-        verifiedResponse={detail?.verifiedResponse}
-      />
-    );
-
-    this.setState({ streaming: null });
+      return {
+        chats: [
+          ...prev.chats,
+          <Chat
+            key={Math.random().toString()}
+            time={this.getTimeString()}
+            pictureURL={this.#botIconUrl}
+            content={this.buildStreamingContent(finalizedStream)}
+            autoPlay={prev.autoPlay}
+            userMessage={false}
+            allowCopy={!isError}
+            relatedPrompts={detail?.relatedPrompts}
+            verifiedResponse={detail?.verifiedResponse}
+          />,
+        ],
+        streaming: null,
+      };
+    });
   }
 
   onChatSend = (event) => {
@@ -668,7 +653,7 @@ export default class ChatList extends Component {
   onChatReply = (event) => {
     const detail = event.detail;
 
-    if (this.state.streaming) {
+    if (this.#waitingChatId) {
       if (this.#streamFinalized) return;
       this.finalizeStreamingReply(detail);
       return;
